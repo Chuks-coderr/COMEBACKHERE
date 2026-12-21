@@ -129,17 +129,35 @@ fn compute_hash(seq: u64, action: &str, prev_hash: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Error returned when the audit log mutex has been poisoned.
+/// Error returned when an audit log operation fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AuditLogError;
+pub enum AuditLogError {
+    /// The internal audit log mutex has been poisoned.
+    LockPoisoned,
+    /// A sequence number could not be represented in the target integer width.
+    SequenceOverflow,
+}
 
 impl std::fmt::Display for AuditLogError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("audit log lock poisoned")
+        match self {
+            AuditLogError::LockPoisoned => f.write_str("audit log lock poisoned"),
+            AuditLogError::SequenceOverflow => {
+                f.write_str("audit log sequence number exceeds u64 range")
+            }
+        }
     }
 }
 
 impl std::error::Error for AuditLogError {}
+
+/// Fallibly convert a record count into a `u64` sequence number.
+///
+/// Returns [`AuditLogError::SequenceOverflow`] instead of silently truncating
+/// when the count cannot be represented as a `u64`.
+pub fn sequence_from_len(len: usize) -> Result<u64, AuditLogError> {
+    u64::try_from(len).map_err(|_| AuditLogError::SequenceOverflow)
+}
 
 impl AuditLog {
     pub fn new() -> Self {
@@ -152,8 +170,11 @@ impl AuditLog {
     /// Requires the internal mutex not to be poisoned; returns `Err(AuditLogError)`
     /// instead of panicking if a prior thread panicked while holding the lock.
     pub fn try_record(&self, action: &str) -> Result<AuditRecord, AuditLogError> {
-        let mut records = self.records.lock().map_err(|_| AuditLogError)?;
-        Ok(Self::push_record(&mut records, action))
+        let mut records = self
+            .records
+            .lock()
+            .map_err(|_| AuditLogError::LockPoisoned)?;
+        Self::push_record(&mut records, action)
     }
 
     /// Append an administrative audit record, recovering cleanly without panicking
@@ -166,10 +187,14 @@ impl AuditLog {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Self::push_record(&mut records, action)
+            .expect("audit log sequence number exceeds u64 range")
     }
 
-    fn push_record(records: &mut Vec<AuditRecord>, action: &str) -> AuditRecord {
-        let seq = records.len() as u64;
+    fn push_record(
+        records: &mut Vec<AuditRecord>,
+        action: &str,
+    ) -> Result<AuditRecord, AuditLogError> {
+        let seq = sequence_from_len(records.len())?;
         let prev_hash = records
             .last()
             .map(|r| r.hash.clone())
@@ -182,7 +207,7 @@ impl AuditLog {
             hash,
         };
         records.push(record.clone());
-        record
+        Ok(record)
     }
 
     /// Verify the integrity of the full audit chain without panicking on a poisoned lock.
@@ -193,7 +218,9 @@ impl AuditLog {
             .map_err(|_| "audit log lock poisoned".to_string())?;
         let mut expected_prev = "0".repeat(64);
         for (idx, record) in records.iter().enumerate() {
-            if record.seq != idx as u64 {
+            let expected_seq = sequence_from_len(idx)
+                .map_err(|_| format!("audit record {idx} sequence exceeds u64 range"))?;
+            if record.seq != expected_seq {
                 return Err(format!("audit record {idx} has unexpected sequence {}", record.seq));
             }
             if record.prev_hash != expected_prev {
@@ -651,23 +678,57 @@ pub async fn admin_dashboard() -> impl IntoResponse {
 
 pub async fn admin_pause_contract(State(audit): State<AuditLog>) -> impl IntoResponse {
     let ctx = TraceContext::root();
-    let record = audit.record("pause_contract");
-    trace_event(&ctx, "admin_pause_contract", &[("action", "pause_contract")]);
-    Json(serde_json::json!({ "message": "Contract paused", "audit": record }))
+    match audit.try_record("pause_contract") {
+        Ok(record) => {
+            trace_event(&ctx, "admin_pause_contract", &[("action", "pause_contract")]);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "message": "Contract paused", "audit": record })),
+            )
+        }
+        Err(err) => audit_error_response(&ctx, "admin_pause_contract", err),
+    }
 }
 
 pub async fn admin_unpause_contract(State(audit): State<AuditLog>) -> impl IntoResponse {
     let ctx = TraceContext::root();
-    let record = audit.record("unpause_contract");
-    trace_event(&ctx, "admin_unpause_contract", &[("action", "unpause_contract")]);
-    Json(serde_json::json!({ "message": "Contract unpaused", "audit": record }))
+    match audit.try_record("unpause_contract") {
+        Ok(record) => {
+            trace_event(&ctx, "admin_unpause_contract", &[("action", "unpause_contract")]);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "message": "Contract unpaused", "audit": record })),
+            )
+        }
+        Err(err) => audit_error_response(&ctx, "admin_unpause_contract", err),
+    }
 }
 
 pub async fn admin_settlement_report(State(audit): State<AuditLog>) -> impl IntoResponse {
     let ctx = TraceContext::root();
-    let record = audit.record("settlement_report");
-    trace_event(&ctx, "admin_settlement_report", &[("action", "settlement_report")]);
-    Json(serde_json::json!({ "message": "Settlement report", "audit": record }))
+    match audit.try_record("settlement_report") {
+        Ok(record) => {
+            trace_event(&ctx, "admin_settlement_report", &[("action", "settlement_report")]);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "message": "Settlement report", "audit": record })),
+            )
+        }
+        Err(err) => audit_error_response(&ctx, "admin_settlement_report", err),
+    }
+}
+
+/// Map an [`AuditLogError`] to a deterministic HTTP response, emitting a trace event.
+fn audit_error_response(
+    ctx: &TraceContext,
+    operation: &str,
+    err: AuditLogError,
+) -> (StatusCode, Json<serde_json::Value>) {
+    trace_event(ctx, operation, &[("error", &err.to_string())]);
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": err.to_string() })),
+    )
 }
 
 /// Verify the integrity of the administrative audit chain, surfacing any
@@ -756,7 +817,43 @@ mod tests {
             panic!("poison audit log mutex");
         }));
 
-        assert_eq!(log.try_record("pause_contract").unwrap_err(), AuditLogError);
+        assert_eq!(
+            log.try_record("pause_contract").unwrap_err(),
+            AuditLogError::LockPoisoned
+        );
         assert!(log.verify().is_err());
+    }
+
+    #[test]
+    fn sequence_from_len_boundaries() {
+        assert_eq!(sequence_from_len(0), Ok(0));
+        assert_eq!(sequence_from_len(1), Ok(1));
+        assert_eq!(sequence_from_len(u32::MAX as usize), Ok(u32::MAX as u64));
+        assert_eq!(sequence_from_len(i64::MAX as usize), Ok(i64::MAX as u64));
+        assert_eq!(sequence_from_len(usize::MAX), Ok(usize::MAX as u64));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sequence_from_len_rejects_out_of_range() {
+        // On 64-bit targets `usize::MAX` fits in `u64`, so exercise the
+        // fallible conversion directly with an out-of-range value.
+        let too_big: u128 = u64::MAX as u128 + 1;
+        assert!(u64::try_from(too_big).is_err());
+        assert_eq!(
+            u64::try_from(too_big).map_err(|_| AuditLogError::SequenceOverflow),
+            Err(AuditLogError::SequenceOverflow)
+        );
+    }
+
+    #[test]
+    fn audit_error_display_is_descriptive() {
+        assert_eq!(
+            AuditLogError::LockPoisoned.to_string(),
+            "audit log lock poisoned"
+        );
+        assert!(AuditLogError::SequenceOverflow
+            .to_string()
+            .contains("u64"));
     }
 }

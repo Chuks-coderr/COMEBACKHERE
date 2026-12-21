@@ -1,6 +1,33 @@
 use dashmap::DashMap;
+use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Domain errors returned by [`IdempotencyStore`] operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdempotencyError {
+    /// The requested key is not present in the store (e.g. it was never
+    /// inserted, was already evicted, or was removed concurrently).
+    MissingEntry(String),
+    /// The key exists but its recorded payload hash does not match the
+    /// payload hash supplied by the caller.
+    PayloadMismatch(String),
+}
+
+impl fmt::Display for IdempotencyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IdempotencyError::MissingEntry(key) => {
+                write!(f, "idempotency entry not found for key '{key}'")
+            }
+            IdempotencyError::PayloadMismatch(key) => {
+                write!(f, "Idempotency-Key '{key}' reused with different request payload")
+            }
+        }
+    }
+}
+
+impl std::error::Error for IdempotencyError {}
 
 /// A cached response stored against an idempotency key.
 #[derive(Clone)]
@@ -56,14 +83,19 @@ impl IdempotencyStore {
     }
 
     /// Return the cached response if the key exists, has not expired, and matches the payload hash.
-    /// Returns None if the key doesn't exist or has expired.
-    /// Panics if the key exists but payload doesn't match (idempotency violation).
-    pub fn get(&self, key: &str, payload_hash: &str) -> Result<Option<CachedResponse>, String> {
+    /// Returns `Ok(None)` if the key doesn't exist or has expired.
+    /// Returns `Err(IdempotencyError::PayloadMismatch)` if the key exists but the
+    /// payload doesn't match (idempotency violation).
+    pub fn get(
+        &self,
+        key: &str,
+        payload_hash: &str,
+    ) -> Result<Option<CachedResponse>, IdempotencyError> {
         if let Some(entry) = self.inner.get(key) {
             if entry.recorded_at.elapsed() < self.ttl {
                 // Key exists and is fresh - validate payload matches
                 if entry.payload_hash != payload_hash {
-                    return Err("Idempotency-Key reused with different request payload".to_string());
+                    return Err(IdempotencyError::PayloadMismatch(key.to_string()));
                 }
                 return Ok(Some(entry.clone()));
             }
@@ -72,6 +104,20 @@ impl IdempotencyStore {
             self.inner.remove(key);
         }
         Ok(None)
+    }
+
+    /// Backdate an existing entry's `recorded_at` timestamp so that it is
+    /// considered expired. Returns `Err(IdempotencyError::MissingEntry)` if the
+    /// key is not present in the store instead of panicking.
+    pub fn backdate_entry(&self, key: &str, age: Duration) -> Result<(), IdempotencyError> {
+        let mut entry = self
+            .inner
+            .get_mut(key)
+            .ok_or_else(|| IdempotencyError::MissingEntry(key.to_string()))?;
+        entry.recorded_at = Instant::now()
+            .checked_sub(age)
+            .ok_or_else(|| IdempotencyError::MissingEntry(key.to_string()))?;
+        Ok(())
     }
 
     /// Insert a response into the store with payload hash for idempotency validation.
@@ -202,12 +248,48 @@ mod tests {
 
         store.insert("pay:3:stale".to_string(), 200, serde_json::json!({"ok": true}), String::new());
         // Backdate the entry past its TTL.
-        {
-            let mut entry = store.inner.get_mut("pay:3:stale").unwrap();
-            entry.recorded_at = Instant::now() - ttl - Duration::from_millis(10);
-        }
+        store
+            .backdate_entry("pay:3:stale", ttl + Duration::from_millis(10))
+            .expect("inserted entry should be present and backdatable");
         store.purge_expired();
         assert_eq!(store.inner.len(), 0);
+    }
+
+    /// Backdating a key that is not in the store returns a typed error instead
+    /// of panicking.
+    #[tokio::test]
+    async fn test_backdate_missing_entry_returns_error() {
+        let store = IdempotencyStore::new_with_sweep_interval(
+            Duration::from_secs(60),
+            Duration::from_secs(3600),
+        );
+
+        let err = store
+            .backdate_entry("pay:3:missing", Duration::from_millis(10))
+            .expect_err("backdating a missing key must return an error");
+        assert_eq!(err, IdempotencyError::MissingEntry("pay:3:missing".to_string()));
+    }
+
+    /// Payload mismatches surface as a typed error rather than a panic.
+    #[tokio::test]
+    async fn test_get_payload_mismatch_returns_error() {
+        let store = IdempotencyStore::new_with_sweep_interval(
+            Duration::from_secs(60),
+            Duration::from_secs(3600),
+        );
+        let key = IdempotencyStore::make_key("pay", 4, "k1");
+        store.insert(key.clone(), 200, serde_json::json!({"ok": true}), "hash-a".to_string());
+
+        let cached = store
+            .get(&key, "hash-a")
+            .expect("matching payload should succeed")
+            .expect("entry should be present");
+        assert_eq!(cached.status, 200);
+
+        let err = store
+            .get(&key, "hash-b")
+            .expect_err("mismatched payload must return an error");
+        assert_eq!(err, IdempotencyError::PayloadMismatch(key));
     }
 
     /// A first delivery claims the key; a retried delivery is rejected.
@@ -243,10 +325,9 @@ mod tests {
         let key = IdempotencyStore::make_key("webhook", 0, "evt_exp");
 
         assert!(store.try_claim(key.clone()));
-        {
-            let mut entry = store.inner.get_mut(&key).unwrap();
-            entry.recorded_at = Instant::now() - ttl - Duration::from_millis(10);
-        }
+        store
+            .backdate_entry(&key, ttl + Duration::from_millis(10))
+            .expect("claimed entry should be present and backdatable");
         assert!(store.try_claim(key), "expired claim should be reclaimable");
     }
 }

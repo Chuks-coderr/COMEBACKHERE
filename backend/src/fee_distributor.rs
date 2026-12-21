@@ -374,14 +374,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_calculate_fees_basic() {
+    fn test_calculate_fees_basic() -> Result<(), FeeDistributorError> {
         let distributor = FeeDistributor::new(FeeDistributorConfig::default());
-        let result = distributor.calculate_fees(100_000).unwrap();
+        let result = distributor.calculate_fees(100_000)?;
 
         assert_eq!(result.gross_amount, 100_000);
         assert!(result.fee_amount > 0);
         assert!(result.net_amount > 0);
         assert_eq!(result.gross_amount, result.net_amount + result.fee_amount);
+        Ok(())
+    }
+
+    #[test]
+    fn test_calculate_fees_returns_typed_error_instead_of_panicking() {
+        // Previously this path was reached via an unguarded `.unwrap()` in the
+        // happy-path test; a misconfigured distributor must now surface a
+        // deterministic typed error rather than panicking.
+        let config = FeeDistributorConfig {
+            fee_percentage_ppt: 100_001,
+            ..Default::default()
+        };
+        let distributor = FeeDistributor::new(config);
+
+        let result = distributor.calculate_fees(100_000);
+        assert!(matches!(
+            result,
+            Err(FeeDistributorError::InvalidFeePercentage(_))
+        ));
+
+        // The same failure must propagate through the queueing entry point
+        // without consuming queue capacity or concurrency slots.
+        let queued =
+            distributor.queue_distribution("dist-1".to_string(), "merchant-1".to_string(), 100_000);
+        assert!(matches!(
+            queued,
+            Err(FeeDistributorError::InvalidFeePercentage(_))
+        ));
+        assert_eq!(distributor.queue_depth().unwrap_or(usize::MAX), 0);
+        assert_eq!(distributor.active_count(), 0);
     }
 
     #[test]
