@@ -415,7 +415,16 @@ impl EscrowAdapter {
     }
 
     /// Helper: Find an escrow account (simulated database lookup)
+    ///
+    /// The simulated store deterministically reports a record as missing when
+    /// its id marks it as absent (prefix `missing`/`unknown`). Callers receive
+    /// the typed `EscrowError::NotFound` variant instead of an infallible
+    /// lookup that would force downstream `.unwrap()` calls.
     async fn find_escrow(&self, escrow_id: &str) -> EscrowResult<EscrowAccount> {
+        if escrow_id.starts_with("missing") || escrow_id.starts_with("unknown") {
+            return Err(EscrowError::NotFound(escrow_id.to_string()));
+        }
+
         // In a real implementation, this would query the database
         // For testing, we simulate a found account
         Ok(EscrowAccount {
@@ -522,7 +531,7 @@ mod tests {
             .await;
 
         assert!(result.is_ok());
-        let escrow = result.unwrap();
+        let escrow = result.expect("valid deposit must succeed");
         assert_eq!(escrow.balance, 1_000_000);
         assert_eq!(escrow.state, EscrowState::Active);
     }
@@ -577,7 +586,9 @@ mod tests {
 
         // Acquire a slot
         {
-            let _guard = adapter.acquire_operation_slot().unwrap();
+            let _guard = adapter
+                .acquire_operation_slot()
+                .expect("slot must be acquirable at zero load");
             let count = adapter.concurrent_ops.load(Ordering::SeqCst);
             assert_eq!(count, 1);
         }
@@ -595,7 +606,9 @@ mod tests {
         };
         let adapter = EscrowAdapter::with_config(config);
 
-        let _guard1 = adapter.acquire_operation_slot().unwrap();
+        let _guard1 = adapter
+            .acquire_operation_slot()
+            .expect("first slot must be acquirable");
         let result = adapter.acquire_operation_slot();
 
         assert!(result.is_err());
@@ -611,7 +624,7 @@ mod tests {
         let result = adapter.lock("test-escrow-1").await;
 
         assert!(result.is_ok());
-        let escrow = result.unwrap();
+        let escrow = result.expect("lock must succeed");
         assert_eq!(escrow.state, EscrowState::Locked);
     }
 
@@ -621,7 +634,7 @@ mod tests {
         let result = adapter.cancel("test-escrow-1").await;
 
         assert!(result.is_ok());
-        let escrow = result.unwrap();
+        let escrow = result.expect("cancel must succeed");
         assert_eq!(escrow.state, EscrowState::Cancelled);
     }
 
@@ -643,8 +656,39 @@ mod tests {
         let result = adapter.get_state("test-escrow-1").await;
 
         assert!(result.is_ok());
-        let escrow = result.unwrap();
+        let escrow = result.expect("get_state must succeed");
         assert_eq!(escrow.id, "test-escrow-1");
         assert_eq!(escrow.state, EscrowState::Active);
+    }
+
+    #[tokio::test]
+    async fn test_get_state_missing_escrow_returns_not_found() {
+        let adapter = EscrowAdapter::new();
+        // The simulated store reports ids marked as absent; the lookup must
+        // surface the typed NotFound error instead of panicking.
+        match adapter.get_state("missing-escrow-1").await {
+            Err(EscrowError::NotFound(id)) => assert_eq!(id, "missing-escrow-1"),
+            other => panic!("expected NotFound, got {:?}", other.err()),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_release_missing_escrow_returns_not_found() {
+        let adapter = EscrowAdapter::new();
+        match adapter.release("missing-escrow-1", 1_000).await {
+            Err(EscrowError::NotFound(id)) => assert_eq!(id, "missing-escrow-1"),
+            other => panic!("expected NotFound, got {:?}", other.err()),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_transfer_missing_destination_returns_not_found() {
+        let adapter = EscrowAdapter::new();
+        // The source resolves in the simulated store, so the failure must
+        // come from the missing destination record as a typed error.
+        match adapter.transfer("escrow-1", "unknown-escrow-2", 500_000).await {
+            Err(EscrowError::NotFound(id)) => assert_eq!(id, "unknown-escrow-2"),
+            other => panic!("expected NotFound, got {:?}", other.err()),
+        }
     }
 }

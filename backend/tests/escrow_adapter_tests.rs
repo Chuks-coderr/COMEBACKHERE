@@ -553,6 +553,28 @@ async fn test_error_messages_informative() {
 // Performance and Stress Tests
 // ============================================================================
 
+/// Test that a lookup of an absent escrow returns the typed NotFound error
+/// instead of panicking or producing a bogus Active record.
+#[tokio::test]
+async fn test_missing_escrow_returns_not_found() {
+    let adapter = EscrowAdapter::new();
+
+    match adapter.get_state("missing-escrow-1").await {
+        Err(EscrowError::NotFound(id)) => assert_eq!(id, "missing-escrow-1"),
+        other => panic!("expected NotFound from get_state, got {:?}", other.err()),
+    }
+
+    match adapter.release("missing-escrow-1", 1_000).await {
+        Err(EscrowError::NotFound(_)) => {}
+        other => panic!("expected NotFound from release, got {:?}", other.err()),
+    }
+
+    match adapter.transfer("escrow-1", "unknown-escrow-2", 500_000).await {
+        Err(EscrowError::NotFound(_)) => {}
+        other => panic!("expected NotFound from transfer, got {:?}", other.err()),
+    }
+}
+
 /// Test rapid sequential operations
 #[tokio::test]
 async fn test_rapid_sequential_operations() {

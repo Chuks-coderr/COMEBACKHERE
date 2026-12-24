@@ -144,9 +144,17 @@ impl FeeDistributor {
         Self::validate_fee_percentage(self.config.fee_percentage_ppt)?;
 
         // Calculate fee based on percentage using checked arithmetic.
-        // Use u128 intermediate to avoid overflow for large gross amounts.
-        let fee_from_percentage = (gross_amount as u128)
-            .checked_mul(self.config.fee_percentage_ppt as u128)
+        // Widening conversions use TryFrom so no cast can ever silently
+        // truncate or wrap; widening u64/u32 -> u128 is infallible today,
+        // but the fallible form keeps this guarantee if widths change.
+        // The narrowing back to u64 fails closed with AmountOverflow.
+        let gross_wide = u128::try_from(gross_amount)
+            .map_err(|_| FeeDistributorError::AmountOverflow)?;
+        let percentage_wide = u128::try_from(self.config.fee_percentage_ppt)
+            .map_err(|_| FeeDistributorError::AmountOverflow)?;
+
+        let fee_from_percentage = gross_wide
+            .checked_mul(percentage_wide)
             .and_then(|f| f.checked_div(1000))
             .and_then(|f| u64::try_from(f).ok())
             .ok_or(FeeDistributorError::AmountOverflow)?;
@@ -537,6 +545,51 @@ mod tests {
         let distributor = FeeDistributor::new(config);
         assert!(matches!(
             distributor.calculate_fees(100_000),
+            Err(FeeDistributorError::InvalidFeePercentage(_))
+        ));
+    }
+
+    #[test]
+    fn test_calculate_fees_boundary_conversions() {
+        let distributor = FeeDistributor::new(FeeDistributorConfig::default());
+
+        // Zero input fails closed before any conversion runs.
+        assert!(matches!(
+            distributor.calculate_fees(0),
+            Err(FeeDistributorError::ZeroAmount)
+        ));
+
+        // u64::MAX widens losslessly; with the default 5% fee the result
+        // still fits in u64, so it must succeed without truncation.
+        let calc = distributor.calculate_fees(u64::MAX).unwrap();
+        assert_eq!(calc.gross_amount, u64::MAX);
+        assert_eq!(calc.gross_amount, calc.net_amount + calc.fee_amount);
+
+        // i64::MAX is a representable u64 amount and must round-trip intact.
+        let calc = distributor.calculate_fees(i64::MAX as u64).unwrap();
+        assert_eq!(calc.gross_amount, i64::MAX as u64);
+    }
+
+    #[test]
+    fn test_calculate_fees_out_of_range_fails_closed() {
+        // A valid-but-maximal percentage makes the u128 fee wider than u64;
+        // the narrowing conversion must error instead of truncating.
+        let distributor = FeeDistributor::new(FeeDistributorConfig {
+            fee_percentage_ppt: 100_000,
+            ..Default::default()
+        });
+        assert!(matches!(
+            distributor.calculate_fees(u64::MAX),
+            Err(FeeDistributorError::AmountOverflow)
+        ));
+
+        // u32::MAX percentage is out of range and fails validation first.
+        let distributor = FeeDistributor::new(FeeDistributorConfig {
+            fee_percentage_ppt: u32::MAX,
+            ..Default::default()
+        });
+        assert!(matches!(
+            distributor.calculate_fees(u64::MAX),
             Err(FeeDistributorError::InvalidFeePercentage(_))
         ));
     }

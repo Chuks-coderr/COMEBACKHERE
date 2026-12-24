@@ -1,12 +1,11 @@
 use axum::{
     async_trait,
-    extract::{ConnectInfo, FromRequest, Request},
+    extract::{FromRequest, Request},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use serde::de::DeserializeOwned;
-use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::types::ErrorResponse;
@@ -45,6 +44,24 @@ fn payload_too_large() -> Response {
                 MAX_PAYLOAD_SIZE
             ),
             code: Some(413),
+        }),
+    )
+        .into_response()
+}
+
+/// Typed fail-closed rejection used when the configured payload cap cannot be
+/// represented in the platform's `usize` width. Returning this deterministic
+/// bounds error prevents a truncated limit from silently admitting oversized
+/// request bodies.
+fn payload_limit_unrepresentable() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(ErrorResponse {
+            error: format!(
+                "Configured payload limit {} exceeds platform addressable body size",
+                MAX_PAYLOAD_SIZE
+            ),
+            code: Some(500),
         }),
     )
         .into_response()
@@ -101,11 +118,15 @@ where
         // Reject early when the Content-Type header is not application/json.
         // Axum's Json extractor already does this, but we surface a structured
         // error body instead of the plain-text default rejection.
-        let content_type = req
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+        // A non-UTF-8 header value cannot be a valid media type, so it gets a
+        // precise typed rejection instead of falling through to the generic
+        // "must be JSON" error below.
+        let content_type = match req.headers().get(header::CONTENT_TYPE) {
+            None => "",
+            Some(value) => value
+                .to_str()
+                .map_err(|_| unprocessable("Invalid Content-Type header"))?,
+        };
 
         if content_type.len() > MAX_HEADER_VALUE_LEN {
             return Err(unprocessable("Content-Type header is too long"));
@@ -127,8 +148,14 @@ where
 
         // Enforce the size limit on the streamed body as well, since a client
         // may omit or understate Content-Length (e.g. chunked transfer).
+        // The u64 cap is converted to the platform's usize width fallibly: a
+        // target that cannot represent the limit fails closed with the typed
+        // bounds rejection rather than truncating the cap.
+        let max_payload_bytes = usize::try_from(MAX_PAYLOAD_SIZE)
+            .map_err(|_| payload_limit_unrepresentable())?;
+
         let (parts, body) = req.into_parts();
-        let bytes = axum::body::to_bytes(body, MAX_PAYLOAD_SIZE as usize)
+        let bytes = axum::body::to_bytes(body, max_payload_bytes)
             .await
             .map_err(|_| payload_too_large())?;
 
@@ -448,16 +475,8 @@ impl RateLimitKey {
     }
 }
 
-/// Explicit configuration of which peers are trusted to set forwarding headers.
-///
-/// `X-Forwarded-For` is only honoured when the *direct* connection peer is one
-/// of the configured trusted proxies. Forwarded headers from any other peer are
-/// ignored and the direct connection IP is used instead, so a client cannot
-/// spoof its source address to influence client-IP or rate-limit decisions.
-#[derive(Debug, Clone, Default)]
-pub struct TrustedProxies {
-    trusted: Vec<IpAddr>,
-}
+/// The live trusted-proxy configuration used by the rate limiter lives in the
+/// crate root (`crate::TrustedProxies`); no duplicate is kept here.
 
 #[cfg(test)]
 mod tests {
@@ -477,7 +496,7 @@ mod tests {
             .method("POST")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
-            .unwrap()
+            .expect("test request must build")
     }
 
     async fn extract(req: Request) -> Result<ValidatedBody<Sample>, Response> {
@@ -496,7 +515,7 @@ mod tests {
             .method("POST")
             .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
             .body(Body::from(r#"{"name":"ok"}"#))
-            .unwrap();
+            .expect("test request must build");
         assert!(extract(req).await.is_ok());
     }
 
@@ -505,7 +524,7 @@ mod tests {
         let req = HttpRequest::builder()
             .method("POST")
             .body(Body::from(r#"{"name":"ok"}"#))
-            .unwrap();
+            .expect("test request must build");
         let err = extract(req).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
@@ -516,7 +535,7 @@ mod tests {
             .method("POST")
             .header(header::CONTENT_TYPE, "text/plain")
             .body(Body::from(r#"{"name":"ok"}"#))
-            .unwrap();
+            .expect("test request must build");
         let err = extract(req).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
@@ -534,7 +553,7 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::CONTENT_LENGTH, (MAX_PAYLOAD_SIZE + 1).to_string())
             .body(Body::from(r#"{"name":"ok"}"#))
-            .unwrap();
+            .expect("test request must build");
         let err = extract(req).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
@@ -546,7 +565,7 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::CONTENT_LENGTH, "not-a-number")
             .body(Body::from(r#"{"name":"ok"}"#))
-            .unwrap();
+            .expect("test request must build");
         let err = extract(req).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
@@ -554,12 +573,15 @@ mod tests {
     #[tokio::test]
     async fn rejects_oversized_streamed_body() {
         // No Content-Length: the streamed body must still be bounded.
-        let big = format!(r#"{{"name":"{}"}}"#, "a".repeat(MAX_PAYLOAD_SIZE as usize + 1));
+        let big = format!(
+            r#"{{"name":"{}"}}"#,
+            "a".repeat(usize::try_from(MAX_PAYLOAD_SIZE).expect("payload cap must fit usize") + 1)
+        );
         let req = HttpRequest::builder()
             .method("POST")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(big))
-            .unwrap();
+            .expect("test request must build");
         let err = extract(req).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
@@ -569,6 +591,100 @@ mod tests {
         let big = format!(r#"{{"name":"{}"}}"#, "a".repeat(MAX_FIELD_LEN + 1));
         let err = extract(json_request(&big)).await.unwrap_err();
         assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn accepts_content_length_zero() {
+        let req = HttpRequest::builder()
+            .method("POST")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, "0")
+            .body(Body::from(r#"{"name":"ok"}"#))
+            .expect("test request must build");
+        let result = extract(req).await;
+        assert!(result.is_ok(), "zero Content-Length must be accepted");
+    }
+
+    #[tokio::test]
+    async fn accepts_content_length_exactly_at_limit() {
+        // Exactly at the cap: not oversized, so it must not be rejected as 413.
+        let req = HttpRequest::builder()
+            .method("POST")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, MAX_PAYLOAD_SIZE.to_string())
+            .body(Body::from(r#"{"name":"ok"}"#))
+            .expect("test request must build");
+        let result = extract(req).await;
+        assert!(result.is_ok(), "payload at the exact limit must be accepted");
+    }
+
+    #[tokio::test]
+    async fn rejects_content_length_u32_and_i64_max_as_oversized() {
+        for raw in [u32::MAX.to_string(), i64::MAX.to_string(), u64::MAX.to_string()] {
+            let req = HttpRequest::builder()
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_LENGTH, raw)
+                .body(Body::from(r#"{"name":"ok"}"#))
+                .expect("test request must build");
+            let err = extract(req)
+                .await
+                .expect_err("oversized Content-Length must be rejected");
+            assert_eq!(err.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_out_of_range_content_length_as_invalid() {
+        // u64::MAX + 1 cannot be parsed as a u64 length; it must fail closed
+        // with the typed invalid-header rejection, never wrap or truncate.
+        let req = HttpRequest::builder()
+            .method("POST")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, "18446744073709551616")
+            .body(Body::from(r#"{"name":"ok"}"#))
+            .expect("test request must build");
+        let err = extract(req)
+            .await
+            .expect_err("out-of-range Content-Length must be rejected");
+        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn payload_cap_converts_losslessly_to_usize() {
+        // On platforms whose usize width cannot represent the configured cap,
+        // the extractor fails closed; here we assert the current platform
+        // converts the cap without truncation.
+        let converted = usize::try_from(MAX_PAYLOAD_SIZE)
+            .expect("payload cap must convert to usize on this platform");
+        assert_eq!(converted as u64, MAX_PAYLOAD_SIZE);
+    }
+
+    #[tokio::test]
+    async fn rejects_non_utf8_content_type_header() {
+        // A header value that is not valid UTF-8 cannot be a media type; the
+        // extractor must return the deterministic typed rejection for an
+        // invalid Content-Type header instead of panicking or masking it with
+        // the generic "must be JSON" error.
+        let invalid_value = axum::http::HeaderValue::from_bytes(&[0xFF, 0xFE])
+            .expect("opaque header bytes must be representable");
+        let mut req = json_request(r#"{"name":"ok"}"#);
+        req.headers_mut()
+            .insert(header::CONTENT_TYPE, invalid_value);
+
+        let err = extract(req).await.expect_err("non-UTF-8 Content-Type must be rejected");
+        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn pre_epoch_timestamps_saturate_to_zero() {
+        // Timestamps before the Unix epoch cannot be represented as unsigned
+        // seconds; serialisation must saturate deterministically instead of
+        // panicking or wrapping.
+        assert_eq!(
+            system_time_to_unix(SystemTime::UNIX_EPOCH - Duration::from_secs(10)),
+            0
+        );
     }
 
     #[test]
